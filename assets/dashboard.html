@@ -479,7 +479,22 @@
         const cardStates = [];
         let isSyncingCrosshair = false;
 
-        function sliceSeriesFrom(pts, cutoffMs) {
+        function hasBoundaryBetween(x0, x1, boundaryMsList) {
+            if (!boundaryMsList || boundaryMsList.length === 0 || x1 <= x0) return false;
+            let lo = 0;
+            let hi = boundaryMsList.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (boundaryMsList[mid] <= x0) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo < boundaryMsList.length && boundaryMsList[lo] <= x1;
+        }
+
+        function sliceSeriesFrom(pts, cutoffMs, boundaryMsList = []) {
             if (!pts || pts.length === 0) return [];
             if (cutoffMs == null || !Number.isFinite(cutoffMs)) return pts.slice();
 
@@ -499,6 +514,9 @@
 
             const prev = pts[lo - 1];
             const next = pts[lo];
+            if (hasBoundaryBetween(prev.x, next.x, boundaryMsList)) {
+                return pts.slice(lo);
+            }
             const dx = next.x - prev.x;
             const leftY = (dx <= 0 || prev.y === next.y)
                 ? prev.y
@@ -583,6 +601,7 @@
                 allActualPts,
                 actualDataset,
                 actualPointRadius,
+                boundaryMsList,
                 toggleContainer
             } = state;
 
@@ -596,9 +615,9 @@
             chart.options.plugins.boundaries.display = bounds.boundariesDisplay;
 
             if (actualDataset) {
-                const visiblePts = sliceSeriesFrom(allActualPts, minX);
+                const visiblePts = sliceSeriesFrom(allActualPts, minX, boundaryMsList);
                 updateDatasetPoints(actualDataset, visiblePts);
-                actualDataset.pointRadius = actualPointRadius(visiblePts);
+                actualDataset.pointRadius = actualPointRadius(visiblePts, boundaryMsList);
             }
             chart.data.datasets.forEach(ds => {
                 if (ds !== actualDataset && ds._decimated) {
@@ -987,11 +1006,26 @@
                 const initialMax = initialBounds.maxX;
 
                 // Actual series
+                const boundaryMsList = (rep.boundaries || [])
+                    .map(d => new Date(d).getTime())
+                    .filter(t => Number.isFinite(t))
+                    .sort((a, b) => a - b);
                 const allActualPts = (rep.series || []).map(pt => ({ x: pt[0], y: pt[1] * 100 }));
-                const actualPointRadius = pts => (pts.length === 1 ? 2 : 0);
+                const actualPointRadius = (pts, boundaries) => {
+                    if (pts.length === 1) return 2;
+                    if (!boundaries || boundaries.length === 0) return 0;
+                    return ctx => {
+                        const data = ctx.dataset?.data;
+                        const i = ctx.dataIndex;
+                        if (!data || i == null || !data[i]) return 0;
+                        const hasPrev = i > 0 && !hasBoundaryBetween(data[i - 1].x, data[i].x, boundaries);
+                        const hasNext = i + 1 < data.length && !hasBoundaryBetween(data[i].x, data[i + 1].x, boundaries);
+                        return (!hasPrev && !hasNext) ? 2 : 0;
+                    };
+                };
                 let actualDataset = null;
                 if (allActualPts.length > 0) {
-                    const initialActualPts = sliceSeriesFrom(allActualPts, initialMin);
+                    const initialActualPts = sliceSeriesFrom(allActualPts, initialMin, boundaryMsList);
                     actualDataset = {
                         label: 'Actual',
                         data: initialActualPts,
@@ -1000,19 +1034,25 @@
                         borderWidth: 2,
                         borderJoinStyle: 'round',
                         borderCapStyle: 'round',
-                        pointRadius: actualPointRadius(initialActualPts),
+                        pointRadius: actualPointRadius(initialActualPts, boundaryMsList),
                         pointHoverRadius: 4,
                         tension: 0,
+                        segment: {
+                            borderColor: ctx => hasBoundaryBetween(ctx.p0.parsed.x, ctx.p1.parsed.x, boundaryMsList)
+                                ? 'transparent'
+                                : undefined
+                        },
                     };
                     datasets.push(actualDataset);
                 }
 
                 // Budget line
                 if (rep.window_start && rep.reset_time) {
+                    const budgetStartY = (rep.budget_start != null ? rep.budget_start : 1) * 100;
                     datasets.push({
                         label: 'Budget',
                         data: [
-                            { x: new Date(rep.window_start).getTime(), y: 100 },
+                            { x: new Date(rep.window_start).getTime(), y: budgetStartY },
                             { x: new Date(rep.reset_time).getTime(), y: 0 }
                         ],
                         borderColor: themeColors.budget,
@@ -1026,11 +1066,11 @@
                 if (p.rate_per_h != null && p.rate_per_h >= 0) {
                     const startX = new Date(p.last_sample).getTime();
                     const startY = p.remaining_now * 100;
-                    let endX, endY;
+                    let endX = NaN, endY = 0;
                     if (p.empty_at) {
                         endX = new Date(p.empty_at).getTime();
                         endY = 0;
-                    } else {
+                    } else if (p.reset_time) {
                         endX = new Date(p.reset_time).getTime();
                         endY = (p.at_reset || 0) * 100;
                     }
@@ -1136,6 +1176,7 @@
                         allActualPts,
                         actualDataset,
                         actualPointRadius,
+                        boundaryMsList,
                         toggleContainer,
                         currentRange: isShort ? '5h' : '7d'
                     };

@@ -128,6 +128,38 @@ impl BucketReport {
     }
 }
 
+fn normalized_start_remaining(current: &[Sample]) -> f64 {
+    current
+        .first()
+        .map(|s| {
+            if !s.remaining.is_finite() || s.remaining >= 0.995 {
+                1.0
+            } else {
+                s.remaining.clamp(0.0, 1.0)
+            }
+        })
+        .unwrap_or(1.0)
+}
+
+/// Returns the starting remaining fraction (`0.0..=1.0`) for the `Budget` reference line
+/// of `rep`. Standard windows start at `1.0` (`100%`); shortened windows anchored at a
+/// mid-window refill start at the refilled level (normalized to `1.0` when `>= 0.995`).
+pub fn budget_start_remaining(rep: &BucketReport) -> f64 {
+    let Some(ws) = rep.window_start else {
+        return 1.0;
+    };
+    let is_shortened_refill = rep
+        .prognosis
+        .reset_time
+        .zip(window_length(&rep.window))
+        .is_some_and(|(rt, dur)| ws > rt - dur);
+    if is_shortened_refill {
+        normalized_start_remaining(&rep.current)
+    } else {
+        1.0
+    }
+}
+
 /// Lifts transient in-window reservation hold dips to the tightest non-increasing
 /// upper envelope supported by later samples in the same reset window.
 ///
@@ -160,6 +192,7 @@ pub fn window_boundaries(samples: &[Sample]) -> Vec<usize> {
             (Some(c), Some(p)) => c > p + Duration::seconds(60),
             _ => false,
         };
+        let reset_cleared = prev.reset_time.is_some() && curr.reset_time.is_none();
         let reset_expired = match prev.reset_time {
             Some(p) => p <= curr.ts,
             None => false,
@@ -169,7 +202,8 @@ pub fn window_boundaries(samples: &[Sample]) -> Vec<usize> {
             prev.remaining >= 0.995 && curr.remaining >= 0.995 && !prev.disabled && !curr.disabled;
         if disabled_changed
             || (!both_untouched_full
-                && ((reset_moved && (reset_expired || quota_increased)) || large_quota_jump))
+                && (((reset_moved || reset_cleared) && (reset_expired || quota_increased))
+                    || large_quota_jump))
         {
             boundaries.push(i);
         }
@@ -198,6 +232,33 @@ pub fn prognose(current: &[Sample], tight: f64) -> Prognosis {
     let end = match last.reset_time {
         Some(rt) => rt,
         None => {
+            let all_untouched_full = r0 >= 0.995
+                && current
+                    .iter()
+                    .all(|s| !s.disabled && s.remaining >= 0.995 && r0 >= s.remaining - 1e-6);
+            if all_untouched_full {
+                let status = if r0 < tight {
+                    Status::Tight
+                } else {
+                    Status::OnTrack
+                };
+                return Prognosis {
+                    remaining_now: r0,
+                    reset_time: None,
+                    last_sample: t0,
+                    budget_now: None,
+                    rate_per_h: Some(0.0),
+                    safe_rate_per_h: None,
+                    at_reset: Some(r0),
+                    empty_at: None,
+                    status,
+                };
+            }
+            let (status, empty_at) = if r0 <= 0.0 {
+                (Status::WillRunOut, Some(t0))
+            } else {
+                (Status::Collecting, None)
+            };
             return Prognosis {
                 remaining_now: r0,
                 reset_time: None,
@@ -206,8 +267,8 @@ pub fn prognose(current: &[Sample], tight: f64) -> Prognosis {
                 rate_per_h: None,
                 safe_rate_per_h: None,
                 at_reset: None,
-                empty_at: None,
-                status: Status::Collecting,
+                empty_at,
+                status,
             };
         }
     };
@@ -550,10 +611,39 @@ pub fn analyze_owned(samples: Vec<Sample>, tight: f64) -> Vec<BucketReport> {
                 })
             });
 
-        let window_start = if last.disabled || is_orphaned_by_longer_limit {
+        let nominal_window_start = if last.disabled || is_orphaned_by_longer_limit {
             None
         } else {
             last.reset_time.and_then(|rt| l_dur.map(|dur| rt - dur))
+        };
+
+        // Detect a mid-window server refill: a boundary inside the same `reset_time` window
+        // (within 60s jitter) where quota jumped sharply before reset. Anchor `window_start`
+        // at the refill timestamp so `Window` view, `Budget`, and `budget_now` track the
+        // active post-refill quota cleanly while `7d`/`30d`/`All` keep earlier history.
+        let is_mid_window_refill = last_boundary > 0
+            && !last.disabled
+            && !is_orphaned_by_longer_limit
+            && match (nominal_window_start, last.reset_time) {
+                (Some(nws), Some(rt)) => {
+                    let prev = &history[last_boundary - 1];
+                    let curr = &history[last_boundary];
+                    !prev.disabled
+                        && !curr.disabled
+                        && curr.ts > nws
+                        && curr.ts < rt
+                        && curr.remaining > prev.remaining + 0.10
+                        && prev
+                            .reset_time
+                            .is_some_and(|prt| (rt - prt).abs() <= Duration::seconds(60))
+                }
+                _ => false,
+            };
+
+        let window_start = if is_mid_window_refill {
+            Some(history[last_boundary].ts)
+        } else {
+            nominal_window_start
         };
 
         let mut current: Vec<Sample> = if let Some(ws) = window_start {
@@ -562,32 +652,57 @@ pub fn analyze_owned(samples: Vec<Sample>, tight: f64) -> Vec<BucketReport> {
             candidate.to_vec()
         };
 
-        // Untouched 100% rolling-reset buckets slide `reset_time` forward on each poll,
-        // leaving `window_start` at `last.ts` with < 15m in `current`. Fall back to the
-        // trailing `>= 0.995` plateau bounded to one window length so status evaluates cleanly.
-        let current_span_sufficient = current.len() >= 2
-            && (current.last().unwrap().ts - current.first().unwrap().ts) >= Duration::minutes(15);
-        let all_plateau_high = current.iter().all(|s| !s.disabled && s.remaining >= 0.995);
-        let not_declining_from_start = current
-            .first()
-            .is_none_or(|first| last.remaining >= first.remaining - 1e-6);
-        if !last.disabled
-            && !is_orphaned_by_longer_limit
-            && last.remaining >= 0.995
-            && !current_span_sufficient
-            && all_plateau_high
-            && not_declining_from_start
-        {
+        // Untouched 100% buckets either omit `reset_time` until the first token is spent
+        // (leaving `window_start` as `None` with an unbounded `candidate`) or slide
+        // `reset_time` forward on each poll (leaving `window_start` at `last.ts` with
+        // < 15m in `current`). Normalize both to the trailing `>= 0.995` plateau bounded
+        // to one window length so status evaluates cleanly and `analyze` / `analyze_since`
+        // stay strictly equivalent.
+        if !last.disabled && !is_orphaned_by_longer_limit {
             let plateau_cutoff = l_dur.and_then(|dur| last.ts.checked_sub_signed(dur));
-            let plateau_start = candidate
-                .iter()
-                .rposition(|s| {
-                    s.disabled || s.remaining < 0.995 || plateau_cutoff.is_some_and(|c| s.ts < c)
-                })
-                .map_or(0, |idx| idx + 1);
-            let plateau = &candidate[plateau_start..];
-            if plateau.len() > current.len() {
-                current = plateau.to_vec();
+            if last.reset_time.is_none() {
+                if let Some(cutoff_ts) = plateau_cutoff {
+                    current.retain(|s| s.ts >= cutoff_ts);
+                }
+                if last.remaining >= 0.995 {
+                    let plateau_start = candidate
+                        .iter()
+                        .rposition(|s| {
+                            s.disabled
+                                || s.remaining < 0.995
+                                || plateau_cutoff.is_some_and(|c| s.ts < c)
+                        })
+                        .map_or(0, |idx| idx + 1);
+                    let plateau = &candidate[plateau_start..];
+                    let plateau_not_declining =
+                        plateau.iter().all(|s| last.remaining >= s.remaining - 1e-6);
+                    if plateau_not_declining {
+                        current = plateau.to_vec();
+                    }
+                }
+            } else if last.remaining >= 0.995 {
+                let current_span_sufficient = current.len() >= 2
+                    && (current.last().unwrap().ts - current.first().unwrap().ts)
+                        >= Duration::minutes(15);
+                let all_plateau_high = current.iter().all(|s| !s.disabled && s.remaining >= 0.995);
+                let not_declining_in_current =
+                    current.iter().all(|s| last.remaining >= s.remaining - 1e-6);
+                if !current_span_sufficient && all_plateau_high && not_declining_in_current {
+                    let plateau_start = candidate
+                        .iter()
+                        .rposition(|s| {
+                            s.disabled
+                                || s.remaining < 0.995
+                                || plateau_cutoff.is_some_and(|c| s.ts < c)
+                        })
+                        .map_or(0, |idx| idx + 1);
+                    let plateau = &candidate[plateau_start..];
+                    let plateau_not_declining =
+                        plateau.iter().all(|s| last.remaining >= s.remaining - 1e-6);
+                    if plateau_not_declining && plateau.len() > current.len() {
+                        current = plateau.to_vec();
+                    }
+                }
             }
         }
 
@@ -595,7 +710,7 @@ pub fn analyze_owned(samples: Vec<Sample>, tight: f64) -> Vec<BucketReport> {
             current.push(last.clone());
         }
 
-        let prognosis = if is_orphaned_by_longer_limit {
+        let mut prognosis = if is_orphaned_by_longer_limit {
             let mut orphaned_last = last.clone();
             orphaned_last.disabled = true;
             orphaned_last.ts = latest_ts;
@@ -615,6 +730,15 @@ pub fn analyze_owned(samples: Vec<Sample>, tight: f64) -> Vec<BucketReport> {
             seg_start = seg_end;
         }
         smooth_window_holds(&mut current);
+
+        if is_mid_window_refill && let (Some(ws), Some(rt)) = (window_start, prognosis.reset_time) {
+            let span_ms = (rt - ws).num_milliseconds() as f64;
+            let left_ms = (rt - prognosis.last_sample).num_milliseconds() as f64;
+            if span_ms > 0.0 && left_ms > 0.0 {
+                let start_rem = normalized_start_remaining(&current);
+                prognosis.budget_now = Some((start_rem * (left_ms / span_ms)).clamp(0.0, 1.0));
+            }
+        }
 
         reports.push(BucketReport {
             group,
@@ -2143,5 +2267,261 @@ mod tests {
             Status::Disabled,
             "exhausted gemini-argon-weekly must not orphan gemini-5h"
         );
+    }
+
+    #[test]
+    fn reset_to_untouched_full_without_reset_time_recovers_to_100_on_track() {
+        let t0 = base_time();
+        let reset_prev = t0 + Duration::minutes(10);
+        let mk = |min_offset: i64, id: &str, window: &str, rem, rt, disabled| Sample {
+            ts: t0 + Duration::minutes(min_offset),
+            group: "Claude and GPT models".to_string(),
+            bucket_id: id.to_string(),
+            window: window.to_string(),
+            remaining: rem,
+            reset_time: rt,
+            disabled,
+        };
+
+        // 1. Exhausted 3p-weekly (0%) + disabled 3p-5h, then reset to untouched 100% with reset_time=None.
+        let mut samples = vec![
+            mk(0, "3p-weekly", "weekly", 0.0, Some(reset_prev), false),
+            mk(0, "3p-5h", "5h", 1.0, None, true),
+            mk(5, "3p-weekly", "weekly", 0.0, Some(reset_prev), false),
+            mk(5, "3p-5h", "5h", 1.0, None, true),
+            mk(11, "3p-weekly", "weekly", 1.0, None, false),
+            mk(11, "3p-5h", "5h", 1.0, None, false),
+        ];
+        let reports = analyze(&samples, 0.10);
+        let weekly = reports.iter().find(|r| r.bucket_id == "3p-weekly").unwrap();
+        let five_h = reports.iter().find(|r| r.bucket_id == "3p-5h").unwrap();
+
+        assert_eq!(weekly.prognosis.remaining_now, 1.0);
+        assert_eq!(weekly.prognosis.status, Status::OnTrack);
+        assert_eq!(weekly.prognosis.rate_per_h, Some(0.0));
+        assert_eq!(weekly.prognosis.at_reset, Some(1.0));
+        assert_eq!(weekly.prognosis.reset_time, None);
+        assert_eq!(weekly.boundaries, vec![t0 + Duration::minutes(11)]);
+
+        assert_eq!(five_h.prognosis.remaining_now, 1.0);
+        assert_eq!(five_h.prognosis.status, Status::OnTrack);
+        assert_eq!(five_h.prognosis.rate_per_h, Some(0.0));
+        assert_eq!(five_h.prognosis.at_reset, Some(1.0));
+        assert_eq!(five_h.prognosis.reset_time, None);
+        assert_eq!(five_h.boundaries, vec![t0 + Duration::minutes(11)]);
+
+        // 2. Once the first token is spent (e.g. 0.996 with a new reset_time), do not absorb
+        // the prior idle 1.0 plateau into the new window before 15m of active data accrues.
+        let next_weekly_reset = t0 + Duration::minutes(85) + Duration::days(7);
+        samples.push(mk(40, "3p-weekly", "weekly", 1.0, None, false));
+        samples.push(mk(
+            86,
+            "3p-weekly",
+            "weekly",
+            0.996,
+            Some(next_weekly_reset),
+            false,
+        ));
+        let after_first_spend = analyze(&samples, 0.10);
+        let weekly_after = after_first_spend
+            .iter()
+            .find(|r| r.bucket_id == "3p-weekly")
+            .unwrap();
+        assert_eq!(weekly_after.current.len(), 1);
+        assert_eq!(weekly_after.prognosis.status, Status::Collecting);
+
+        // 3. Small burn (<10%) followed by expiry + cleared reset_time still creates a boundary.
+        let minor_burn_reset = vec![
+            mk(0, "3p-weekly", "weekly", 0.95, Some(reset_prev), false),
+            mk(11, "3p-weekly", "weekly", 1.0, None, false),
+        ];
+        assert_eq!(window_boundaries(&minor_burn_reset), vec![1]);
+
+        // 4. Negative boundaries: partial remaining with reset_time=None stays Collecting;
+        // exhausted remaining with reset_time=None reports WillRunOut.
+        let partial = analyze(&[mk(0, "3p-5h", "5h", 0.72, None, false)], 0.10);
+        assert_eq!(partial[0].prognosis.status, Status::Collecting);
+        assert_eq!(partial[0].prognosis.rate_per_h, None);
+
+        let empty = analyze(&[mk(0, "3p-5h", "5h", 0.0, None, false)], 0.10);
+        assert_eq!(empty[0].prognosis.status, Status::WillRunOut);
+        assert_eq!(empty[0].prognosis.empty_at, Some(t0));
+
+        // 5. Bounded equivalence across 60 days of untouched reset_time=None samples.
+        let mut long_idle = Vec::new();
+        let mut ts = t0 - Duration::days(60);
+        while ts <= t0 {
+            long_idle.push(Sample {
+                ts,
+                group: "G".to_string(),
+                bucket_id: "g-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            });
+            ts += Duration::hours(1);
+        }
+        let cutoff = analysis_cutoff(t0, 30);
+        let bounded: Vec<Sample> = long_idle
+            .iter()
+            .filter(|s| s.ts >= cutoff)
+            .cloned()
+            .collect();
+        let r_full = &analyze(&long_idle, 0.10)[0];
+        let r_bounded = &analyze_since(bounded, cutoff, 0.10)[0];
+        assert_eq!(r_full.current, r_bounded.current);
+        assert_eq!(r_full.prognosis, r_bounded.prognosis);
+        assert!(
+            r_full
+                .current
+                .iter()
+                .all(|s| s.ts >= t0 - Duration::days(7))
+        );
+
+        // 6. Bounded equivalence when an older (< cutoff) reset_time=None sample was < 0.995
+        // or had a minor 1.0 -> 0.996 dip before cutoff, AND non-monotonic interior peak rejection.
+        let mut stale_low_idle = vec![Sample {
+            ts: t0 - Duration::days(10),
+            group: "G".to_string(),
+            bucket_id: "g-weekly".to_string(),
+            window: "weekly".to_string(),
+            remaining: 0.95,
+            reset_time: None,
+            disabled: false,
+        }];
+        let mut ts2 = t0 - Duration::days(9);
+        while ts2 <= t0 {
+            stale_low_idle.push(Sample {
+                ts: ts2,
+                group: "G".to_string(),
+                bucket_id: "g-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            });
+            ts2 += Duration::hours(6);
+        }
+        let status_cutoff = analysis_cutoff(t0, 0);
+        let bounded_stale: Vec<Sample> = stale_low_idle
+            .iter()
+            .filter(|s| s.ts >= status_cutoff)
+            .cloned()
+            .collect();
+        let full_stale = &analyze(&stale_low_idle, 0.10)[0];
+        let bounded_stale_rep = &analyze_since(bounded_stale, status_cutoff, 0.10)[0];
+        assert_eq!(full_stale.prognosis, bounded_stale_rep.prognosis);
+        assert_eq!(full_stale.current, bounded_stale_rep.current);
+        assert_eq!(full_stale.prognosis.status, Status::OnTrack);
+
+        // Non-monotonic interior peak [0.996, 1.0, 0.996] must NOT be treated as untouched full.
+        let interior_peak = vec![
+            mk(0, "3p-5h", "5h", 0.996, None, false),
+            mk(5, "3p-5h", "5h", 1.000, None, false),
+            mk(10, "3p-5h", "5h", 0.996, None, false),
+        ];
+        let rep_peak = &analyze(&interior_peak, 0.10)[0];
+        assert_eq!(rep_peak.prognosis.status, Status::Collecting);
+    }
+
+    #[test]
+    fn mid_window_refill_anchors_window_start_and_budget_while_normal_reset_stays_nominal() {
+        let win_start = base_time();
+        let reset = win_start + Duration::days(7);
+        let mk = |hours: i64, rem: f64, rt: DateTime<Utc>| Sample {
+            ts: win_start + Duration::hours(hours),
+            group: "Gemini Models".to_string(),
+            bucket_id: "gemini-weekly".to_string(),
+            window: "weekly".to_string(),
+            remaining: rem,
+            reset_time: Some(rt),
+            disabled: false,
+        };
+
+        // 1. Full mid-window refill (54.7% -> 99.99%) inside the same reset_time window.
+        let refill_ts = win_start + Duration::hours(120); // 48h left until reset
+        let samples = vec![
+            mk(0, 1.00, reset),
+            mk(60, 0.75, reset),
+            mk(119, 0.547, reset),
+            mk(120, 0.9999, reset),
+            mk(132, 0.96, reset), // 36h left out of 48h post-refill span => budget_now = 0.75
+        ];
+        let rep = &analyze(&samples, 0.10)[0];
+        assert_eq!(rep.window_start, Some(refill_ts));
+        assert_eq!(budget_start_remaining(rep), 1.0);
+        assert!(
+            (rep.prognosis.budget_now.unwrap() - 0.75).abs() < 1e-6,
+            "expected post-refill budget_now=0.75, got {:?}",
+            rep.prognosis.budget_now
+        );
+
+        // Bounded equivalence with analyze_since.
+        let cutoff = analysis_cutoff(samples.last().unwrap().ts, 0);
+        let bounded = analyze_since(samples.clone(), cutoff, 0.10);
+        assert_eq!(bounded[0].window_start, rep.window_start);
+        assert_eq!(bounded[0].prognosis, rep.prognosis);
+
+        // 2. Partial mid-window top-up (30% -> 80%): budget starts at 0.80 and decays linearly.
+        let partial = vec![
+            mk(0, 1.00, reset),
+            mk(119, 0.30, reset),
+            mk(120, 0.80, reset),
+            mk(132, 0.75, reset), // 36/48 * 0.80 = 0.60
+        ];
+        let rep_partial = &analyze(&partial, 0.10)[0];
+        assert_eq!(rep_partial.window_start, Some(refill_ts));
+        assert!((budget_start_remaining(rep_partial) - 0.80).abs() < 1e-6);
+        assert!((rep_partial.prognosis.budget_now.unwrap() - 0.60).abs() < 1e-6);
+
+        // 2b. Partial mid-window refill within 30s of nominal_window_start:
+        // budget_start_remaining and prognosis.budget_now must agree without a 60s gap.
+        let early_refill_samples = vec![
+            Sample {
+                ts: win_start + Duration::seconds(10),
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.30,
+                reset_time: Some(reset),
+                disabled: false,
+            },
+            Sample {
+                ts: win_start + Duration::seconds(30),
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.80,
+                reset_time: Some(reset),
+                disabled: false,
+            },
+        ];
+        let rep_early = &analyze(&early_refill_samples, 0.10)[0];
+        assert_eq!(
+            rep_early.window_start,
+            Some(win_start + Duration::seconds(30))
+        );
+        assert!((budget_start_remaining(rep_early) - 0.80).abs() < 1e-6);
+        assert!((rep_early.prognosis.budget_now.unwrap() - 0.80).abs() < 1e-6);
+
+        // 3. Negative boundary: normal reset to a new reset_time (even after a 2h collection gap)
+        // keeps window_start at reset_time - 7d, NOT shifted to the first collected sample.
+        let next_reset = reset + Duration::days(7);
+        let normal_reset = vec![
+            mk(166, 0.20, reset),
+            Sample {
+                ts: reset + Duration::hours(2),
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.99,
+                reset_time: Some(next_reset),
+                disabled: false,
+            },
+        ];
+        let rep_normal = &analyze(&normal_reset, 0.10)[0];
+        assert_eq!(rep_normal.window_start, Some(reset));
+        assert_eq!(budget_start_remaining(rep_normal), 1.0);
     }
 }
