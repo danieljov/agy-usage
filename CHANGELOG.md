@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-25
+
+### Fixed
+- **Post-Reset Unset `reset_time` Recovery (`src/source.rs`, `src/forecast.rs`, `assets/dashboard.html`)**:
+  - Accepted omitted, `null`, or empty `reset_time` values as `None` on enabled buckets with a valid `remaining_fraction` in `source::parse_usage_with_warnings` (instead of skipping them with a warning and leaving dashboards stuck on pre-reset `0%` / `disabled` samples until new tokens are consumed).
+  - Detected `reset_cleared` (`Some -> None`) window transitions in `forecast::window_boundaries` even when prior burn was `< 10%`, evaluated untouched full (`>= 0.995`, non-declining) `reset_time: None` buckets immediately as `100%` / `0.00%/h` / `Status::OnTrack`, kept `analyze` and `analyze_since` bounded-equivalent across idle plateaus, and guarded `else if (p.reset_time)` for HTML projection lines.
+- **Mid-Window Server Refills, Chart Segmentation & TUI Legend Rendering (`src/forecast.rs`, `src/tui.rs`, `src/html.rs`, `assets/dashboard.html`)**:
+  - Anchored `window_start`, `prognosis.budget_now`, and the `Budget` reference line (`forecast::budget_start_remaining`, `CompactReport.budget_start`) to mid-window server refill boundaries (same `reset_time` window with a large upward quota jump) while preserving `reset_time - window_length` anchoring for normal resets and sleep gaps.
+  - Split TUI `Actual` curves cleanly across all `rep.boundaries` and disabled outages using full `DateTime<Utc>` precision (rendering 1-point segments as `Scatter`), clamped `Window` `x_min` when `window_start` is `None` to one window length, and right-padded active TUI chart legend labels to prevent Braille dot bleed into the legend box.
+  - Compressed contiguous non-disabled boundary-delimited runs independently in `html::render`, disabled linear interpolation across boundaries in `sliceSeriesFrom`, broke Chart.js line segments cleanly across resets/refills/disabled outages, and kept isolated single-point segments visible.
+
 ## [0.6.0] - 2026-11-13
 
 ### Added
@@ -202,6 +213,7 @@ Initial release of `agy-usage`: quota history, burn-rate prognosis, and interact
   - Standalone, stripped Linux x86_64 binary archives with SHA-256 checksums published via automated GitHub Release workflow.
   - Automated one-line curl installation script (`install.sh`) with automated SHA-256 checksum verification.
 
+[0.6.1]: https://github.com/danieljov/agy-usage/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/danieljov/agy-usage/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/danieljov/agy-usage/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/danieljov/agy-usage/compare/v0.3.1...v0.4.0
