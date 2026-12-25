@@ -2085,3 +2085,185 @@ fn cli_broken_pipe_and_unterminated_append_hardening() {
     }
     assert!(out_html.exists());
 }
+
+#[test]
+fn cli_collect_and_status_recover_from_exhausted_to_100_when_reset_time_omitted() {
+    let bin_path = env!("CARGO_BIN_EXE_agy-usage");
+    let root = tempdir().unwrap();
+    let data_dir = root.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let samples_path = data_dir.join("samples.jsonl");
+
+    // Seed pre-reset samples: exhausted 3p-weekly (0%) and disabled 3p-5h.
+    let now = chrono::Utc::now();
+    let expired_reset = now - chrono::Duration::minutes(5);
+    let seed_ts = now - chrono::Duration::minutes(10);
+    agy_usage::store::append(
+        &samples_path,
+        &[
+            agy_usage::model::Sample {
+                ts: seed_ts,
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.0,
+                reset_time: Some(expired_reset),
+                disabled: false,
+            },
+            agy_usage::model::Sample {
+                ts: seed_ts,
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: true,
+            },
+        ],
+    )
+    .unwrap();
+
+    // Fake agy returning post-reset untouched 100% buckets with omitted/null reset_time.
+    let payload_file = root.path().join("usage_reset.json");
+    fs::write(
+        &payload_file,
+        r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": null
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let fake_agy = root.path().join("fake_agy.sh");
+    fs::write(
+        &fake_agy,
+        format!("#!/bin/sh\ncat \"{}\"\n", payload_file.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let collect_out = Command::new(bin_path)
+        .args([
+            "--data-dir",
+            &data_dir.display().to_string(),
+            "--clock",
+            "24h",
+            "collect",
+        ])
+        .env("AGY_BIN", &fake_agy)
+        .output()
+        .unwrap();
+    assert!(
+        collect_out.status.success(),
+        "collect failed: {}",
+        String::from_utf8_lossy(&collect_out.stderr)
+    );
+    let collect_stderr = String::from_utf8_lossy(&collect_out.stderr);
+    assert!(
+        !collect_stderr.contains("warning:"),
+        "expected zero warnings for untouched reset_time-less buckets, got: {collect_stderr}"
+    );
+    assert!(
+        String::from_utf8_lossy(&collect_out.stdout).contains("collected 2 buckets"),
+        "expected 2 buckets collected"
+    );
+
+    let status_out = Command::new(bin_path)
+        .args([
+            "--data-dir",
+            &data_dir.display().to_string(),
+            "--clock",
+            "24h",
+            "status",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(val["worst_status"], "OnTrack");
+    assert_eq!(val["stale"], false);
+    let buckets = val["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 2);
+    for b in buckets {
+        assert_eq!(b["remaining"], 1.0);
+        assert_eq!(b["remaining_pct"], 100.0);
+        assert_eq!(b["status"], "OnTrack");
+        assert!(b["reset_time"].is_null());
+    }
+
+    let show_out = Command::new(bin_path)
+        .args([
+            "--data-dir",
+            &data_dir.display().to_string(),
+            "--clock",
+            "24h",
+            "show",
+            "--once",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        show_out.status.success(),
+        "show --once failed: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let show_text = String::from_utf8_lossy(&show_out.stdout);
+    assert!(
+        show_text.contains("100% left"),
+        "expected 100% left in:\n{show_text}"
+    );
+    assert!(
+        !show_text.contains("disabled"),
+        "should not remain disabled:\n{show_text}"
+    );
+
+    // Generated dashboard.html must also reflect 100% / OnTrack with null reset_time
+    // and exclude the pre-reset disabled 3p-5h placeholder from its series.
+    let html_text = fs::read_to_string(data_dir.join("dashboard.html")).unwrap();
+    let json_start = html_text.find("const data = ").unwrap() + "const data = ".len();
+    let json_end = html_text[json_start..].find(";\n").unwrap();
+    let dash_val: serde_json::Value =
+        serde_json::from_str(&html_text[json_start..json_start + json_end]).unwrap();
+    let dash_reports = dash_val["reports"].as_array().unwrap();
+    assert_eq!(dash_reports.len(), 2);
+    for r in dash_reports {
+        assert_eq!(r["prognosis"]["remaining_now"], 1.0);
+        assert_eq!(r["prognosis"]["status"], "OnTrack");
+        assert!(r["prognosis"]["reset_time"].is_null());
+    }
+    let five_h_dash = dash_reports
+        .iter()
+        .find(|r| r["bucket_id"] == "3p-5h")
+        .unwrap();
+    assert_eq!(
+        five_h_dash["series"].as_array().unwrap().len(),
+        1,
+        "pre-reset disabled 3p-5h sample must be excluded from dashboard series"
+    );
+}

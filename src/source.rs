@@ -149,11 +149,15 @@ pub fn parse_usage_with_warnings(
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
-                let reset_time = bucket
-                    .get("reset_time")
-                    .and_then(Value::as_str)
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| dt.with_timezone(&Utc));
+                let reset_time_res: Result<Option<DateTime<Utc>>, ()> =
+                    match bucket.get("reset_time") {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(s)) if s.is_empty() => Ok(None),
+                        Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
+                            .map(|dt| Some(dt.with_timezone(&Utc)))
+                            .map_err(|_| ()),
+                        Some(_) => Err(()),
+                    };
 
                 let remaining_opt = bucket
                     .get("remaining_fraction")
@@ -168,20 +172,22 @@ pub fn parse_usage_with_warnings(
                         bucket_id: bucket_id.to_string(),
                         window: window.to_string(),
                         remaining: remaining_opt.unwrap_or(0.0),
-                        reset_time,
+                        reset_time: reset_time_res.ok().flatten(),
                         disabled: true,
                     });
                     continue;
                 }
 
-                let (remaining, reset_time) = match (remaining_opt, reset_time) {
-                    (Some(r), Some(rt)) => (r, rt),
+                let (remaining, reset_time) = match (remaining_opt, reset_time_res) {
+                    (Some(r), Ok(rt)) => (r, rt),
                     (r, rt) => {
-                        let reason = match (r.is_none(), rt.is_none()) {
-                            (true, true) => "missing or invalid remaining_fraction and reset_time",
-                            (true, false) => "missing or invalid remaining_fraction",
-                            (false, true) => "missing or invalid reset_time",
-                            (false, false) => "invalid bucket fields",
+                        let reason = match (r.is_none(), &rt) {
+                            (true, Ok(None) | Err(())) => {
+                                "missing or invalid remaining_fraction and reset_time"
+                            }
+                            (true, Ok(Some(_))) => "missing or invalid remaining_fraction",
+                            (false, Err(())) => "invalid reset_time",
+                            (false, Ok(_)) => "invalid bucket fields",
                         };
                         let bucket_label = if bucket_id.is_empty() {
                             "<unknown>"
@@ -206,7 +212,7 @@ pub fn parse_usage_with_warnings(
                     bucket_id: bucket_id.to_string(),
                     window: window.to_string(),
                     remaining,
-                    reset_time: Some(reset_time),
+                    reset_time,
                     disabled: false,
                 });
             }
@@ -949,5 +955,67 @@ mod tests {
         );
         let empty_err = resolve_executable(std::ffi::OsStr::new(""), None, None).unwrap_err();
         assert!(empty_err.to_string().contains("not an executable file"));
+    }
+
+    #[test]
+    fn parse_usage_accepts_unset_reset_time_and_rejects_malformed_reset_time() {
+        let ts = Utc.with_ymd_and_hms(2026, 12, 25, 8, 45, 0).unwrap();
+        let json = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": null
+                                },
+                                {
+                                    "id": "empty-reset",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": ""
+                                },
+                                {
+                                    "id": "bad-reset-type",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": 12345
+                                },
+                                {
+                                    "id": "bad-reset-str",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "not-a-timestamp"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        let (samples, warnings) = parse_usage_with_warnings(json, ts).unwrap();
+        assert_eq!(samples.len(), 3);
+        for (sample, expected_id) in samples.iter().zip(["3p-weekly", "3p-5h", "empty-reset"]) {
+            assert_eq!(sample.bucket_id, expected_id);
+            assert_eq!(sample.remaining, 1.0);
+            assert_eq!(sample.reset_time, None);
+            assert!(!sample.disabled);
+        }
+
+        assert_eq!(warnings.len(), 2, "unexpected warnings: {warnings:?}");
+        assert!(warnings[0].contains("bad-reset-type") && warnings[0].contains("reset_time"));
+        assert!(warnings[1].contains("bad-reset-str") && warnings[1].contains("reset_time"));
     }
 }

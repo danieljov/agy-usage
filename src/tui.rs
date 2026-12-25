@@ -168,10 +168,16 @@ pub fn chart_viewport(rep: &BucketReport, time_range: TimeRange) -> Option<Chart
                 .window_start
                 .map(|ws| ws.timestamp() as f64)
                 .unwrap_or_else(|| {
-                    rep.history
+                    let first_ts = rep
+                        .current
                         .first()
+                        .or_else(|| rep.history.first())
                         .map(|s| s.ts.timestamp() as f64)
-                        .unwrap_or(last_sample_ts)
+                        .unwrap_or(last_sample_ts);
+                    match crate::model::window_length(&rep.window) {
+                        Some(dur) => first_ts.max(last_sample_ts - dur.num_seconds() as f64),
+                        None => first_ts,
+                    }
                 });
             raw_min.min(last_sample_ts)
         }
@@ -212,26 +218,21 @@ pub fn chart_viewport(rep: &BucketReport, time_range: TimeRange) -> Option<Chart
         x_max += 1.0;
     }
 
-    let actual_pts: Vec<(f64, f64)> = if time_range == TimeRange::Window {
-        rep.current
-            .iter()
-            .map(|s| (s.ts.timestamp() as f64, s.remaining * 100.0))
-            .collect()
-    } else {
-        // `history` is sorted by timestamp, so the visible range is a contiguous slice
-        // found by binary search instead of scanning the whole retained history.
-        let lo = rep
-            .history
-            .partition_point(|s| (s.ts.timestamp() as f64) < x_min);
-        let hi = rep
-            .history
-            .partition_point(|s| (s.ts.timestamp() as f64) <= x_max)
-            .max(lo);
-        rep.history[lo..hi]
-            .iter()
-            .map(|s| (s.ts.timestamp() as f64, s.remaining * 100.0))
-            .collect()
-    };
+    // `history` is sorted by timestamp, so the visible range is a contiguous slice
+    // found by binary search across all ranges (including `Window`, so mid-window
+    // refill boundaries do not hide earlier samples in the same quota window).
+    let lo = rep
+        .history
+        .partition_point(|s| (s.ts.timestamp() as f64) < x_min);
+    let hi = rep
+        .history
+        .partition_point(|s| (s.ts.timestamp() as f64) <= x_max)
+        .max(lo);
+    let actual_pts: Vec<(f64, f64)> = rep.history[lo..hi]
+        .iter()
+        .filter(|s| !s.disabled)
+        .map(|s| (s.ts.timestamp() as f64, s.remaining * 100.0))
+        .collect();
 
     let is_short =
         crate::model::window_length(&rep.window).is_some_and(|d| d < chrono::Duration::hours(24));
@@ -500,6 +501,52 @@ where
     }
 }
 
+/// Splits visible non-disabled samples from `rep.history` into contiguous segments
+/// separated by `rep.boundaries` (using full sub-second `DateTime<Utc>` precision so
+/// same-second pre/post-boundary samples never bridge, and regardless of whether
+/// vertical boundary overlays are shown on wide ranges).
+fn actual_segments_for_viewport(
+    rep: &BucketReport,
+    viewport: &ChartViewport,
+) -> Vec<Vec<(f64, f64)>> {
+    let lo = rep
+        .history
+        .partition_point(|s| (s.ts.timestamp() as f64) < viewport.x_min);
+    let hi = rep
+        .history
+        .partition_point(|s| (s.ts.timestamp() as f64) <= viewport.x_max)
+        .max(lo);
+    let visible = &rep.history[lo..hi];
+    if visible.is_empty() {
+        return Vec::new();
+    }
+
+    let mut segs: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current_seg: Vec<(f64, f64)> = Vec::new();
+    let mut b_idx = rep.boundaries.partition_point(|&b| b <= visible[0].ts);
+    for s in visible {
+        let mut crossed = false;
+        while b_idx < rep.boundaries.len() && rep.boundaries[b_idx] <= s.ts {
+            crossed = true;
+            b_idx += 1;
+        }
+        if s.disabled {
+            if !current_seg.is_empty() {
+                segs.push(std::mem::take(&mut current_seg));
+            }
+            continue;
+        }
+        if crossed && !current_seg.is_empty() {
+            segs.push(std::mem::take(&mut current_seg));
+        }
+        current_seg.push((s.ts.timestamp() as f64, s.remaining * 100.0));
+    }
+    if !current_seg.is_empty() {
+        segs.push(current_seg);
+    }
+    segs
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_chart(
     frame: &mut Frame,
@@ -588,7 +635,13 @@ fn draw_chart(
     };
 
     let budget_pts: Vec<(f64, f64)> = match (rep.window_start, rep.prognosis.reset_time) {
-        (Some(ws), Some(rt)) => vec![(ws.timestamp() as f64, 100.0), (rt.timestamp() as f64, 0.0)],
+        (Some(ws), Some(rt)) => vec![
+            (
+                ws.timestamp() as f64,
+                crate::forecast::budget_start_remaining(rep) * 100.0,
+            ),
+            (rt.timestamp() as f64, 0.0),
+        ],
         _ => Vec::new(),
     };
 
@@ -634,6 +687,27 @@ fn draw_chart(
             .labels_alignment(Alignment::Right);
     }
 
+    let actual_segments = actual_segments_for_viewport(rep, &viewport);
+
+    // Ratatui's Chart legend renders each dataset name without clearing trailing cells
+    // inside the legend box, so underlying Braille dots can bleed through right of
+    // shorter names (e.g. "Budget····"). Right-padding every legend label to the max
+    // visible label width keeps the box compact while cleanly overwriting every cell.
+    let mut legend_width = 0usize;
+    if !budget_pts.is_empty() {
+        legend_width = legend_width.max("Budget".len());
+    }
+    if !actual_segments.is_empty() {
+        legend_width = legend_width.max("Actual".len());
+    }
+    if !proj_pts.is_empty() {
+        legend_width = legend_width.max("Projection".len());
+    }
+    if !reset_pts.is_empty() {
+        legend_width = legend_width.max("Reset".len());
+    }
+    let pad_legend = |label: &str| format!("{label:<legend_width$}");
+
     let mut datasets = Vec::new();
     for seg in &boundary_segments {
         datasets.push(
@@ -647,22 +721,28 @@ fn draw_chart(
     if !budget_pts.is_empty() {
         datasets.push(
             Dataset::default()
-                .name("Budget")
+                .name(pad_legend("Budget"))
                 .marker(Marker::Braille)
                 .graph_type(GraphType::Line)
                 .style(Style::default().fg(Color::DarkGray))
                 .data(&budget_pts),
         );
     }
-    if !viewport.actual_pts.is_empty() {
-        datasets.push(
-            Dataset::default()
-                .name("Actual")
-                .marker(Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(Style::default().fg(Color::Cyan))
-                .data(&viewport.actual_pts),
-        );
+    for (seg_idx, seg) in actual_segments.iter().enumerate() {
+        let graph_type = if seg.len() == 1 {
+            GraphType::Scatter
+        } else {
+            GraphType::Line
+        };
+        let mut ds = Dataset::default()
+            .marker(Marker::Braille)
+            .graph_type(graph_type)
+            .style(Style::default().fg(Color::Cyan))
+            .data(seg);
+        if seg_idx == 0 {
+            ds = ds.name(pad_legend("Actual"));
+        }
+        datasets.push(ds);
     }
     if !proj_pts.is_empty() {
         let proj_color = match rep.prognosis.status {
@@ -672,7 +752,7 @@ fn draw_chart(
         };
         datasets.push(
             Dataset::default()
-                .name("Projection")
+                .name(pad_legend("Projection"))
                 .marker(Marker::Braille)
                 .graph_type(GraphType::Scatter)
                 .style(Style::default().fg(proj_color))
@@ -682,7 +762,7 @@ fn draw_chart(
     if !reset_pts.is_empty() {
         datasets.push(
             Dataset::default()
-                .name("Reset")
+                .name(pad_legend("Reset"))
                 .marker(Marker::Braille)
                 .graph_type(GraphType::Line)
                 .style(Style::default().fg(Color::White))
@@ -4052,5 +4132,296 @@ mod tests {
         assert!(dense_30.contains("[1] Pool 00"));
         assert!(dense_30.contains("[8] Pool 07"));
         assert!(dense_30.contains("+4 more bucket(s) in table below"));
+    }
+
+    #[test]
+    fn window_viewport_shows_full_window_across_mid_window_refill_and_clears_legend_bleed() {
+        let win_start = Utc.with_ymd_and_hms(2026, 12, 19, 23, 10, 0).unwrap();
+        let reset = win_start + chrono::Duration::days(7);
+        let mk = |hours: i64, rem: f64, disabled: bool| Sample {
+            ts: win_start + chrono::Duration::hours(hours),
+            group: "Gemini Models".to_string(),
+            bucket_id: "gemini-weekly".to_string(),
+            window: "weekly".to_string(),
+            remaining: rem,
+            reset_time: Some(reset),
+            disabled,
+        };
+
+        // 5 days of normal burn (100% -> 55%), then a mid-window refill back to 99.9%
+        // with the same reset_time, followed by slow burn near 97.7% whose projection
+        // crosses the top-right legend area.
+        let samples = vec![
+            mk(0, 1.00, false),
+            mk(24, 0.90, false),
+            mk(48, 0.80, false),
+            mk(72, 0.70, false),
+            mk(96, 0.62, false),
+            mk(120, 0.55, false),
+            // Mid-window refill boundary at +121h
+            mk(121, 0.999, false),
+            mk(126, 0.985, false),
+            mk(131, 0.977, false),
+        ];
+        let reports = analyze(&samples, 0.10);
+        let rep = &reports[0];
+
+        // Mid-window refill anchors Window view and Budget to the refill (+121h..reset),
+        // giving full width to the active post-refill segment, while D7 retains all 9 samples
+        // across both pre-refill and post-refill segments split at the refill boundary.
+        assert_eq!(rep.window_start, Some(samples[6].ts));
+        assert_eq!(rep.current.len(), 3);
+        let vp_win = chart_viewport(rep, TimeRange::Window).unwrap();
+        assert_eq!(vp_win.x_min, samples[6].ts.timestamp() as f64);
+        assert_eq!(vp_win.actual_pts.len(), 3);
+
+        let vp_7d = chart_viewport(rep, TimeRange::D7).unwrap();
+        assert_eq!(vp_7d.actual_pts.len(), 9);
+        assert_eq!(vp_7d.boundary_xs, vec![samples[6].ts.timestamp() as f64]);
+        let segs_7d = actual_segments_for_viewport(rep, &vp_7d);
+        assert_eq!(segs_7d.len(), 2);
+        assert_eq!(segs_7d[0].len(), 6);
+        assert_eq!(segs_7d[1].len(), 3);
+
+        let now = samples.last().unwrap().ts + chrono::Duration::minutes(5);
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let state = ViewState {
+            clock: ClockFormat::H24,
+            ..Default::default()
+        };
+        terminal.draw(|f| draw(f, &reports, &state, now)).unwrap();
+        let buf = terminal.backend().buffer();
+
+        // Locate the legend box and assert:
+        // 1. All 4 legend items exist exactly once (Actual is not duplicated).
+        // 2. Zero Braille dots (\u{2800}..=\u{28FF}) bleed inside the legend box interior.
+        // 3. The post-refill Actual curve renders in the left half of the Window chart.
+        let mut budget_pos = None;
+        let mut actual_count = 0usize;
+        let mut left_half_cyan_braille = 0usize;
+        for y in 0..36u16 {
+            let mut row = String::new();
+            for x in 0..120u16 {
+                let cell = &buf[(x, y)];
+                let sym = cell.symbol();
+                row.push_str(sym);
+                if x < 60
+                    && y < 28
+                    && cell.fg == Color::Cyan
+                    && sym.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c))
+                {
+                    left_half_cyan_braille += 1;
+                }
+            }
+            if let Some(col) = row.find("Budget") {
+                budget_pos = Some((col as u16, y));
+            }
+            actual_count += row.matches("Actual").count();
+        }
+        assert!(
+            left_half_cyan_braille > 5,
+            "expected post-refill Actual curve in left half of Window chart, got {left_half_cyan_braille} cells"
+        );
+        assert_eq!(
+            actual_count, 1,
+            "split segments must not duplicate Actual in legend"
+        );
+        let (lx, ly) = budget_pos.expect("expected Budget in chart legend");
+        for row_y in ly..ly + 4 {
+            for col_x in lx..lx + 10 {
+                let sym = buf[(col_x, row_y)].symbol();
+                assert!(
+                    !sym.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)),
+                    "Braille dot {sym:?} bled into legend interior at ({col_x}, {row_y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn window_viewport_without_window_start_uses_current_not_ancient_history() {
+        let t_now = Utc.with_ymd_and_hms(2026, 12, 25, 8, 45, 0).unwrap();
+        let old_reset = t_now - chrono::Duration::days(15);
+        let samples = vec![
+            Sample {
+                ts: t_now - chrono::Duration::days(20),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.25,
+                reset_time: Some(old_reset),
+                disabled: false,
+            },
+            Sample {
+                ts: t_now - chrono::Duration::minutes(10),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: t_now,
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+        ];
+        let rep = &analyze(&samples, 0.10)[0];
+        assert_eq!(rep.window_start, None);
+        let vp = chart_viewport(rep, TimeRange::Window).unwrap();
+        assert_eq!(
+            vp.x_min,
+            (t_now - chrono::Duration::minutes(10)).timestamp() as f64
+        );
+        assert_eq!(vp.actual_pts.len(), 2);
+
+        // When window_start is None and remaining < 0.995, Window caps x_min to at most one window length.
+        let long_partial = vec![
+            Sample {
+                ts: t_now - chrono::Duration::days(20),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.80,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: t_now - chrono::Duration::days(5),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.76,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: t_now,
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.72,
+                reset_time: None,
+                disabled: false,
+            },
+        ];
+        let mut rep_partial = analyze(&long_partial, 0.10).into_iter().next().unwrap();
+        let vp_partial = chart_viewport(&rep_partial, TimeRange::Window).unwrap();
+        assert_eq!(
+            vp_partial.x_min,
+            (t_now - chrono::Duration::days(5)).timestamp() as f64
+        );
+        // Even if a report carries an unpruned current starting 20d ago, Window clamps x_min to 7d.
+        rep_partial.current = long_partial.clone();
+        let vp_clamped = chart_viewport(&rep_partial, TimeRange::Window).unwrap();
+        assert_eq!(
+            vp_clamped.x_min,
+            (t_now - chrono::Duration::days(7)).timestamp() as f64
+        );
+    }
+
+    #[test]
+    fn actual_segments_split_across_disabled_outage_on_wide_range_and_subsecond_boundary() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 20, 10, 0, 0).unwrap();
+        // 5h bucket on D7 (show_boundaries == false): disabled outage from Mon to Thu must split segments.
+        let outage_samples = vec![
+            Sample {
+                ts: t0,
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 0.40,
+                reset_time: Some(t0 + chrono::Duration::hours(5)),
+                disabled: false,
+            },
+            Sample {
+                ts: t0 + chrono::Duration::minutes(5),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 0.20,
+                reset_time: Some(t0 + chrono::Duration::hours(5)),
+                disabled: false,
+            },
+            Sample {
+                ts: t0 + chrono::Duration::hours(1),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: true,
+            },
+            Sample {
+                ts: t0 + chrono::Duration::days(3),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: t0 + chrono::Duration::days(3) + chrono::Duration::minutes(5),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+        ];
+        let rep = &analyze(&outage_samples, 0.10)[0];
+        let vp_7d = chart_viewport(rep, TimeRange::D7).unwrap();
+        assert!(!vp_7d.show_boundaries);
+        let segs = actual_segments_for_viewport(rep, &vp_7d);
+        assert_eq!(
+            segs.len(),
+            2,
+            "disabled outage must split Actual segments on D7"
+        );
+        assert_eq!(segs[0].len(), 2);
+        assert_eq!(segs[1].len(), 2);
+
+        // Sub-second boundary: two samples in the same second on opposite sides of a refill boundary split cleanly.
+        let sub_a = t0 + chrono::Duration::milliseconds(100);
+        let sub_b = t0 + chrono::Duration::milliseconds(900);
+        let sub_reset = t0 + chrono::Duration::hours(5);
+        let sub_samples = vec![
+            Sample {
+                ts: sub_a,
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 0.50,
+                reset_time: Some(sub_reset),
+                disabled: false,
+            },
+            Sample {
+                ts: sub_b,
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.00,
+                reset_time: Some(sub_reset),
+                disabled: false,
+            },
+        ];
+        let sub_rep = &analyze(&sub_samples, 0.10)[0];
+        let sub_vp = chart_viewport(sub_rep, TimeRange::Window).unwrap();
+        let sub_segs = actual_segments_for_viewport(sub_rep, &sub_vp);
+        assert_eq!(
+            sub_segs.len(),
+            2,
+            "same-second refill boundary must split segments"
+        );
+        assert_eq!(sub_segs[0], vec![(sub_a.timestamp() as f64, 50.0)]);
+        assert_eq!(sub_segs[1], vec![(sub_b.timestamp() as f64, 100.0)]);
     }
 }

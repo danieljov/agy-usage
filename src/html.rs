@@ -21,6 +21,7 @@ struct CompactReport<'a> {
     label: String,
     window_secs: Option<i64>,
     window_start: Option<DateTime<Utc>>,
+    budget_start: f64,
     reset_time: Option<DateTime<Utc>>,
     boundaries: Vec<DateTime<Utc>>,
     prognosis: &'a Prognosis,
@@ -108,13 +109,34 @@ pub fn render(
     let compact_reports: Vec<CompactReport> = reports
         .iter()
         .map(|r| {
-            let raw_series: Vec<(i64, f64)> = r
-                .history
-                .iter()
-                .filter(|s| s.ts >= cutoff)
-                .map(|s| (s.ts.timestamp_millis(), s.remaining))
-                .collect();
-            let series = compress_series(&raw_series);
+            // Compress each contiguous non-disabled segment separated by boundaries
+            // independently so short disabled outages or reset boundaries never collapse
+            // their bracketing endpoints into a single plateau span.
+            let mut series: Vec<(i64, f64)> = Vec::new();
+            let mut run: Vec<(i64, f64)> = Vec::new();
+            let mut b_idx = r.boundaries.partition_point(|&b| b < cutoff);
+            for s in r.history.iter().filter(|s| s.ts >= cutoff) {
+                let mut crossed_boundary = false;
+                while b_idx < r.boundaries.len() && r.boundaries[b_idx] <= s.ts {
+                    crossed_boundary = true;
+                    b_idx += 1;
+                }
+                if s.disabled {
+                    if !run.is_empty() {
+                        series.extend(compress_series(&run));
+                        run.clear();
+                    }
+                    continue;
+                }
+                if crossed_boundary && !run.is_empty() {
+                    series.extend(compress_series(&run));
+                    run.clear();
+                }
+                run.push((s.ts.timestamp_millis(), s.remaining));
+            }
+            if !run.is_empty() {
+                series.extend(compress_series(&run));
+            }
             CompactReport {
                 group: &r.group,
                 bucket_id: &r.bucket_id,
@@ -122,6 +144,7 @@ pub fn render(
                 label: r.label(reports),
                 window_secs: crate::model::window_length(&r.window).map(|d| d.num_seconds()),
                 window_start: r.window_start,
+                budget_start: crate::model::round4(crate::forecast::budget_start_remaining(r)),
                 reset_time: r.prognosis.reset_time,
                 // Like `series`, limited to the displayed history so the output does
                 // not depend on how much older history was loaded.
@@ -406,8 +429,11 @@ mod tests {
         assert!(output.contains("decimation:"));
         assert!(output.contains("algorithm: 'min-max'"));
         assert!(output.contains("toFixed(1)"));
-        assert!(output.contains("const actualPointRadius = pts => (pts.length === 1 ? 2 : 0);"));
-        assert!(output.contains("pointRadius: actualPointRadius(initialActualPts)"));
+        assert!(output.contains("const actualPointRadius = (pts, boundaries) => {"));
+        assert!(
+            output.contains("pointRadius: actualPointRadius(initialActualPts, boundaryMsList)")
+        );
+        assert!(output.contains("segment: {"));
         assert!(output.contains("pointHoverRadius: 4"));
         assert!(output.contains("emptyAt"));
         assert!(output.contains("❌ now"));
@@ -510,12 +536,18 @@ mod tests {
         assert!(!output.contains("const winMs ="));
         assert!(output.contains("const initialMin = initialBounds.minX;"));
         assert!(output.contains("const initialMax = initialBounds.maxX;"));
+        assert!(output.contains(
+            "const initialActualPts = sliceSeriesFrom(allActualPts, initialMin, boundaryMsList);"
+        ));
         assert!(
-            output.contains("const initialActualPts = sliceSeriesFrom(allActualPts, initialMin);")
+            output.contains(
+                "const visiblePts = sliceSeriesFrom(allActualPts, minX, boundaryMsList);"
+            )
         );
-        assert!(output.contains("const visiblePts = sliceSeriesFrom(allActualPts, minX);"));
         assert!(output.contains("updateDatasetPoints(actualDataset, visiblePts);"));
-        assert!(output.contains("actualDataset.pointRadius = actualPointRadius(visiblePts);"));
+        assert!(output.contains(
+            "actualDataset.pointRadius = actualPointRadius(visiblePts, boundaryMsList);"
+        ));
         assert!(output.contains("min: initialMin"));
         assert!(output.contains("max: initialMax"));
         assert!(output.contains("chart.options.scales.x.min"));
@@ -983,7 +1015,8 @@ mod tests {
         assert!(output.contains("function syncGlobalRangeButtons()"));
 
         // Left-edge interpolation & decimation cleanup
-        assert!(output.contains("function sliceSeriesFrom(pts, cutoffMs)"));
+        assert!(output.contains("function sliceSeriesFrom(pts, cutoffMs, boundaryMsList = [])"));
+        assert!(output.contains("function hasBoundaryBetween(x0, x1, boundaryMsList)"));
         assert!(output.contains("function updateDatasetPoints(ds, nextPts)"));
         assert!(output.contains("delete ds._decimated;"));
         assert!(output.contains("delete ds._data;"));
@@ -1007,5 +1040,159 @@ mod tests {
         assert!(output.contains("getThemeColors().boundary"));
         assert!(output.contains("getThemeColors().crosshair"));
         assert!(output.contains("backgroundColor: themeColors.tooltipBg"));
+    }
+
+    #[test]
+    fn render_guards_null_reset_time_projection_and_omits_disabled_series_points() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 25, 8, 45, 0).unwrap();
+        let samples = vec![
+            Sample {
+                ts: now - Duration::minutes(15),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: true,
+            },
+            Sample {
+                ts: now - Duration::minutes(5),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: now,
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+        ];
+        let reports = crate::forecast::analyze(&samples, 0.10);
+        let output = render(&reports, now, 30, ClockFormat::H24);
+        assert!(output.contains("else if (p.reset_time)"));
+        let val: serde_json::Value = serde_json::from_str(&extract_json(&output)).unwrap();
+        let series = val["reports"][0]["series"].as_array().unwrap();
+        assert_eq!(
+            series.len(),
+            2,
+            "disabled historical samples must be omitted"
+        );
+        assert_eq!(val["reports"][0]["prognosis"]["status"], "OnTrack");
+        assert!(val["reports"][0]["prognosis"]["reset_time"].is_null());
+
+        // Short (<15m) disabled gap between identical 1.0 values preserves bracketing endpoints
+        // around the gap instead of collapsing across it.
+        let short_gap_samples = vec![
+            Sample {
+                ts: now - Duration::minutes(12),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: now - Duration::minutes(9),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: now - Duration::minutes(6),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: true,
+            },
+            Sample {
+                ts: now - Duration::minutes(3),
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+            Sample {
+                ts: now,
+                group: "Claude and GPT models".to_string(),
+                bucket_id: "3p-5h".to_string(),
+                window: "5h".to_string(),
+                remaining: 1.0,
+                reset_time: None,
+                disabled: false,
+            },
+        ];
+        let gap_reports = crate::forecast::analyze(&short_gap_samples, 0.10);
+        let gap_out = render(&gap_reports, now, 30, ClockFormat::H24);
+        let gap_val: serde_json::Value = serde_json::from_str(&extract_json(&gap_out)).unwrap();
+        let gap_series = gap_val["reports"][0]["series"].as_array().unwrap();
+        assert_eq!(
+            gap_series.len(),
+            4,
+            "endpoints bracketing a short disabled gap must be preserved: {gap_series:?}"
+        );
+
+        // Partial mid-window refill serializes budget_start = 0.8 while normal windows emit 1.0.
+        let win_start = now - Duration::days(6);
+        let reset = win_start + Duration::days(7);
+        let partial_refill = vec![
+            Sample {
+                ts: win_start,
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 1.0,
+                reset_time: Some(reset),
+                disabled: false,
+            },
+            Sample {
+                ts: now - Duration::hours(2),
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.30,
+                reset_time: Some(reset),
+                disabled: false,
+            },
+            Sample {
+                ts: now - Duration::hours(1),
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.80,
+                reset_time: Some(reset),
+                disabled: false,
+            },
+            Sample {
+                ts: now,
+                group: "Gemini Models".to_string(),
+                bucket_id: "gemini-weekly".to_string(),
+                window: "weekly".to_string(),
+                remaining: 0.78,
+                reset_time: Some(reset),
+                disabled: false,
+            },
+        ];
+        let refill_reports = crate::forecast::analyze(&partial_refill, 0.10);
+        let refill_out = render(&refill_reports, now, 30, ClockFormat::H24);
+        assert!(refill_out.contains("rep.budget_start"));
+        let refill_val: serde_json::Value =
+            serde_json::from_str(&extract_json(&refill_out)).unwrap();
+        assert_eq!(refill_val["reports"][0]["budget_start"], 0.8);
+        assert_eq!(val["reports"][0]["budget_start"], 1.0);
     }
 }
